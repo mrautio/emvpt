@@ -1,9 +1,12 @@
+mod authorisation;
+mod sent_dol;
+
 use clap::{Parser, ValueEnum};
 use hex;
 use log::{debug, info, log, warn, Level, LevelFilter};
 use log4rs;
 use log4rs::append::file::FileAppender;
-use log4rs::config::{Appender, Config, Root};
+use log4rs::config::{Appender, Config, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use pcsc::{Card, Context, Protocols, Scope, ShareMode, MAX_ATR_SIZE, MAX_BUFFER_SIZE};
 use regex::Regex;
@@ -334,6 +337,10 @@ struct Args {
     /// Write logs to a file instead of stdout
     #[arg(long = "log-file", value_name = "log file")]
     log_file: Option<PathBuf>,
+
+    /// Issuer host URL the ARQC is posted to for online authorisation (JSON, see README), simulated without it
+    #[arg(long = "authorisation-url", value_name = "URL")]
+    authorisation_url: Option<String>,
 }
 
 fn init_logging(log_file: Option<&PathBuf>) -> Result<(), String> {
@@ -351,6 +358,8 @@ fn init_logging(log_file: Option<&PathBuf>) -> Result<(), String> {
 
     let config = Config::builder()
         .appender(Appender::builder().build("file", Box::new(file_appender)))
+        // ureq_proto traces raw HTTP bytes, the bearer token included
+        .logger(Logger::builder().build("ureq_proto", LevelFilter::Debug))
         .build(Root::builder().appender("file").build(LevelFilter::Trace))
         .map_err(|err| err.to_string())?;
 
@@ -376,6 +385,17 @@ fn run() -> Result<Option<String>, String> {
     let stop_after_read = args.stop_after_read;
     let print_tags = args.print_tags;
     let print_tlv = args.print_tlv;
+    // The bearer token is a secret, so it comes from the environment, never the command line
+    let online_authorisation = match &args.authorisation_url {
+        Some(url) => Some(authorisation::OnlineAuthorisation {
+            url: url.clone(),
+            bearer_token: std::env::var("AUTHORISATION_BEARER_TOKEN").map_err(|_| {
+                "--authorisation-url needs AUTHORISATION_BEARER_TOKEN in the environment"
+            })?,
+            sent_dol: sent_dol::SentDolRecorder::default(),
+        }),
+        None => None,
+    };
 
     let mut connection =
         EmvConnection::new(&args.settings.to_string_lossy()).map_err(|err| err.to_string())?;
@@ -383,6 +403,9 @@ fn run() -> Result<Option<String>, String> {
     connection.settings.censor_sensitive_fields = censor_sensitive_fields;
     connection.pse_application_select_callback = Some(Box::new(pse_application_select));
     connection.pin_callback = Some(Box::new(pin_entry));
+    if let Some(online) = &online_authorisation {
+        connection.apdu_hook = Some(Box::new(online.sent_dol.clone()));
+    }
 
     if print_tlv.is_some() {
         let tlv_hex_data = print_tlv
@@ -434,9 +457,19 @@ fn run() -> Result<Option<String>, String> {
     connection.contactless = smart_card_connection.contactless;
     connection.interface = Some(Box::new(smart_card_connection));
 
-    let outcome = purchase(&mut connection, purchase_amount, stop_after_read)
-        .map_err(|err| format!("Transaction terminated: {}", err))?;
+    let outcome = purchase(
+        &mut connection,
+        purchase_amount,
+        stop_after_read,
+        online_authorisation.as_ref(),
+    )
+    .map_err(|err| format!("Transaction terminated: {}", err))?;
 
+    let decided_by = if online_authorisation.is_some() {
+        "the online authorisation"
+    } else {
+        "the simulated online authorisation"
+    };
     match outcome {
         // The ARQC of a contactless card is the Online Request outcome, without an authorisation host the online authorisation
         // decision is simulated
@@ -446,11 +479,11 @@ fn run() -> Result<Option<String>, String> {
         }) => match decision {
             CryptogramType::TransactionCertificate => report_outcome(
                 Level::Info,
-                "Purchase approved by the simulated online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
+                &format!("Purchase approved by {}! Application cryptogram: ARQC (Authorisation Request Cryptogram)", decided_by),
             ),
             _ => report_outcome(
                 Level::Warn,
-                "Purchase declined by the simulated online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
+                &format!("Purchase declined by {}! Application cryptogram: ARQC (Authorisation Request Cryptogram)", decided_by),
             ),
         },
         Some(PurchaseOutcome {
@@ -496,6 +529,7 @@ fn purchase(
     connection: &mut EmvConnection,
     purchase_amount: u64,
     stop_after_read: bool,
+    online_authorisation: Option<&authorisation::OnlineAuthorisation>,
 ) -> Result<Option<PurchaseOutcome>, EmvError> {
     let application = connection.select_payment_application()?;
 
@@ -526,6 +560,11 @@ fn purchase(
     connection.handle_terminal_action_analysis()?;
 
     let card_cryptogram_type = connection.handle_1st_generate_ac()?;
+    if let (CryptogramType::AuthorisationRequestCryptogram, Some(online)) =
+        (card_cryptogram_type, online_authorisation)
+    {
+        authorisation::authorise_online(connection, online)?;
+    }
     let outcome = match card_cryptogram_type {
         CryptogramType::AuthorisationRequestCryptogram if connection.contactless => {
             PurchaseOutcome {
