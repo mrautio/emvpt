@@ -40,6 +40,7 @@ fn print_prompt() -> Result<(), EmvError> {
         .map_err(|err| EmvError::Callback(err.to_string()))
 }
 
+#[derive(Debug)]
 pub enum ReaderError {
     ReaderConnectionFailed(String),
     ReaderNotFound,
@@ -415,7 +416,12 @@ fn run() -> Result<Option<String>, String> {
                                 ReaderError::CardNotFound => {
                                     thread::sleep(time::Duration::from_millis(250));
                                 }
-                                _ => return Err("Could not connect to the reader".to_string()),
+                                err => {
+                                    return Err(format!(
+                                        "Could not connect to the reader: {:?}",
+                                        err
+                                    ))
+                                }
                             },
                         }
                     }
@@ -423,7 +429,7 @@ fn run() -> Result<Option<String>, String> {
                     return Err("Card not found.".to_string());
                 }
             }
-            _ => return Err("Could not connect to the reader".to_string()),
+            err => return Err(format!("Could not connect to the reader: {:?}", err)),
         }
     }
 
