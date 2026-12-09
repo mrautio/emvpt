@@ -7,6 +7,7 @@ use log4rs::config::{Appender, Config, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use pcsc::{Card, Context, Protocols, Scope, ShareMode, MAX_ATR_SIZE, MAX_BUFFER_SIZE};
 use regex::Regex;
+use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::str;
@@ -45,6 +46,17 @@ pub enum ReaderError {
     ReaderNotFound,
     CardConnectionFailed(String),
     CardNotFound,
+}
+
+impl fmt::Display for ReaderError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            ReaderError::ReaderConnectionFailed(msg) => write!(f, "{}", msg),
+            ReaderError::ReaderNotFound => write!(f, "Reader not found"),
+            ReaderError::CardConnectionFailed(msg) => write!(f, "{}", msg),
+            ReaderError::CardNotFound => write!(f, "Card not found"),
+        }
+    }
 }
 
 /// Card interface of the transaction
@@ -415,7 +427,9 @@ fn run() -> Result<Option<String>, String> {
                                 ReaderError::CardNotFound => {
                                     thread::sleep(time::Duration::from_millis(250));
                                 }
-                                _ => return Err("Could not connect to the reader".to_string()),
+                                err => {
+                                    return Err(format!("Could not connect to the reader: {}", err))
+                                }
                             },
                         }
                     }
@@ -423,7 +437,7 @@ fn run() -> Result<Option<String>, String> {
                     return Err("Card not found.".to_string());
                 }
             }
-            _ => return Err("Could not connect to the reader".to_string()),
+            err => return Err(format!("Could not connect to the reader: {}", err)),
         }
     }
 
