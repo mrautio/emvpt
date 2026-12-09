@@ -1399,6 +1399,28 @@ pub struct Settings {
     /// Contactless kernel settings by the Kernel ID (hex) of the selected application, see EmvConnection::kernel_id
     #[serde(default)]
     pub kernels: HashMap<String, KernelSettings>,
+    /// Issuer host timeouts of the terminal simulator's online authorisation (feature online-authorisation)
+    #[serde(default)]
+    pub online_authorisation: OnlineAuthorisationSettings,
+}
+
+/// Timeouts of an online authorisation, so an unresponsive issuer host can't leave the card waiting in the reader
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct OnlineAuthorisationSettings {
+    /// Time to connect to the issuer host
+    pub connect_timeout_ms: u64,
+    /// Time for the whole request, connecting included
+    pub timeout_ms: u64,
+}
+
+impl Default for OnlineAuthorisationSettings {
+    fn default() -> OnlineAuthorisationSettings {
+        OnlineAuthorisationSettings {
+            connect_timeout_ms: 3000,
+            timeout_ms: 10000,
+        }
+    }
 }
 
 /// Settings of a contactless kernel (EMV Contactless Book B), e.g. an international kernel of EMV Contactless Books C-2 to C-8

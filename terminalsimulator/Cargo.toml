@@ -15,3 +15,11 @@ pcsc = "2.9.0"
 regex = "1.13.1"
 hex = "0.4.3"
 rpassword = "7.5.4"
+# native-tls-no-default: OpenSSL with the system's root certificates, like the rest of emvpt
+ureq = { version = "3.6.0", default-features = false, features = ["json", "native-tls-no-default"], optional = true }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
+
+[features]
+# Online authorisation by an issuer host over HTTPS (--authorisation-url), off by default so the default build is local only
+online-authorisation = ["dep:ureq", "dep:serde", "dep:serde_json"]

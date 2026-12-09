@@ -7,3 +7,7 @@ root:
   level: trace
   appenders:
     - stdout
+loggers:
+  # ureq_proto traces raw HTTP bytes, the bearer token included
+  ureq_proto:
+    level: debug
