@@ -1,9 +1,14 @@
+#[cfg(feature = "online-authorisation")]
+mod authorisation;
+#[cfg(feature = "online-authorisation")]
+mod sent_dol;
+
 use clap::{Parser, ValueEnum};
 use hex;
 use log::{debug, info, log, warn, Level, LevelFilter};
 use log4rs;
 use log4rs::append::file::FileAppender;
-use log4rs::config::{Appender, Config, Root};
+use log4rs::config::{Appender, Config, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use pcsc::{Card, Context, Protocols, Scope, ShareMode, MAX_ATR_SIZE, MAX_BUFFER_SIZE};
 use regex::Regex;
@@ -346,6 +351,11 @@ struct Args {
     /// Write logs to a file instead of stdout
     #[arg(long = "log-file", value_name = "log file")]
     log_file: Option<PathBuf>,
+
+    /// Issuer host URL the ARQC is posted to for online authorisation (JSON, see README), simulated without it
+    #[cfg(feature = "online-authorisation")]
+    #[arg(long = "authorisation-url", value_name = "URL")]
+    authorisation_url: Option<String>,
 }
 
 fn init_logging(log_file: Option<&PathBuf>) -> Result<(), String> {
@@ -363,6 +373,8 @@ fn init_logging(log_file: Option<&PathBuf>) -> Result<(), String> {
 
     let config = Config::builder()
         .appender(Appender::builder().build("file", Box::new(file_appender)))
+        // ureq_proto traces raw HTTP bytes, the bearer token included
+        .logger(Logger::builder().build("ureq_proto", LevelFilter::Debug))
         .build(Root::builder().appender("file").build(LevelFilter::Trace))
         .map_err(|err| err.to_string())?;
 
@@ -388,13 +400,37 @@ fn run() -> Result<Option<String>, String> {
     let stop_after_read = args.stop_after_read;
     let print_tags = args.print_tags;
     let print_tlv = args.print_tlv;
-
     let mut connection =
         EmvConnection::new(&args.settings.to_string_lossy()).map_err(|err| err.to_string())?;
 
     connection.settings.censor_sensitive_fields = censor_sensitive_fields;
     connection.pse_application_select_callback = Some(Box::new(pse_application_select));
     connection.pin_callback = Some(Box::new(pin_entry));
+
+    #[cfg(feature = "online-authorisation")]
+    let online_authorisation = match &args.authorisation_url {
+        Some(url) => {
+            // The bearer token is a secret, so it comes from the environment, never the command line
+            let bearer_token = std::env::var("AUTHORISATION_BEARER_TOKEN").map_err(|_| {
+                "--authorisation-url needs AUTHORISATION_BEARER_TOKEN in the environment"
+            })?;
+            let online = authorisation::OnlineAuthorisation::new(
+                url.clone(),
+                bearer_token,
+                &connection.settings,
+            )?;
+            connection.apdu_hook = Some(Box::new(online.sent_dol.clone()));
+            Some(online)
+        }
+        None => None,
+    };
+    #[cfg(feature = "online-authorisation")]
+    let issuer_host = online_authorisation.as_ref().map(|online| {
+        move |connection: &mut EmvConnection| authorisation::authorise_online(connection, online)
+    });
+    #[cfg(not(feature = "online-authorisation"))]
+    let issuer_host: Option<fn(&mut EmvConnection) -> Result<bool, EmvError>> = None;
+    let has_issuer_host = issuer_host.is_some();
 
     if print_tlv.is_some() {
         let tlv_hex_data = print_tlv
@@ -448,23 +484,34 @@ fn run() -> Result<Option<String>, String> {
     connection.contactless = smart_card_connection.contactless;
     connection.interface = Some(Box::new(smart_card_connection));
 
-    let outcome = purchase(&mut connection, purchase_amount, stop_after_read)
-        .map_err(|err| format!("Transaction terminated: {}", err))?;
+    let outcome = purchase(
+        &mut connection,
+        purchase_amount,
+        stop_after_read,
+        issuer_host,
+    )
+    .map_err(|err| format!("Transaction terminated: {}", err))?;
 
+    let decided_by = |went_online: bool| match (has_issuer_host, went_online) {
+        (_, true) => "the online authorisation",
+        (true, false) => "the simulated online authorisation, unable to go online",
+        (false, false) => "the simulated online authorisation",
+    };
     match outcome {
         // The ARQC of a contactless card is the Online Request outcome, without an authorisation host the online authorisation
         // decision is simulated
         Some(PurchaseOutcome {
             online_authorisation: Some(decision),
+            went_online,
             ..
         }) => match decision {
             CryptogramType::TransactionCertificate => report_outcome(
                 Level::Info,
-                "Purchase approved by the simulated online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
+                &format!("Purchase approved by {}! Application cryptogram: ARQC (Authorisation Request Cryptogram)", decided_by(went_online)),
             ),
             _ => report_outcome(
                 Level::Warn,
-                "Purchase declined by the simulated online authorisation! Application cryptogram: ARQC (Authorisation Request Cryptogram)",
+                &format!("Purchase declined by {}! Application cryptogram: ARQC (Authorisation Request Cryptogram)", decided_by(went_online)),
             ),
         },
         Some(PurchaseOutcome {
@@ -503,14 +550,21 @@ fn run() -> Result<Option<String>, String> {
 struct PurchaseOutcome {
     card_cryptogram_type: CryptogramType,
     online_authorisation: Option<CryptogramType>,
+    /// The issuer host's ARC decided, the terminal was able to go online
+    went_online: bool,
 }
 
-/// Purchase sequence made of the transaction steps of the library, None when stopped after reading the card data
-fn purchase(
+/// Purchase sequence made of the transaction steps of the library, None when stopped after reading the card data. An ARQC goes
+/// to `issuer_host`, which returns whether it went online.
+fn purchase<F>(
     connection: &mut EmvConnection,
     purchase_amount: u64,
     stop_after_read: bool,
-) -> Result<Option<PurchaseOutcome>, EmvError> {
+    issuer_host: Option<F>,
+) -> Result<Option<PurchaseOutcome>, EmvError>
+where
+    F: Fn(&mut EmvConnection) -> Result<bool, EmvError>,
+{
     let application = connection.select_payment_application()?;
 
     connection.process_settings()?;
@@ -540,20 +594,29 @@ fn purchase(
     connection.handle_terminal_action_analysis()?;
 
     let card_cryptogram_type = connection.handle_1st_generate_ac()?;
+    let went_online = match (card_cryptogram_type, issuer_host) {
+        (CryptogramType::AuthorisationRequestCryptogram, Some(issuer_host)) => {
+            issuer_host(connection)?
+        }
+        _ => false,
+    };
     let outcome = match card_cryptogram_type {
         CryptogramType::AuthorisationRequestCryptogram if connection.contactless => {
             PurchaseOutcome {
                 card_cryptogram_type: card_cryptogram_type,
                 online_authorisation: Some(connection.handle_2nd_generate_ac()?),
+                went_online,
             }
         }
         CryptogramType::AuthorisationRequestCryptogram => PurchaseOutcome {
             card_cryptogram_type: connection.handle_2nd_generate_ac()?,
             online_authorisation: None,
+            went_online,
         },
         _ => PurchaseOutcome {
             card_cryptogram_type: card_cryptogram_type,
             online_authorisation: None,
+            went_online,
         },
     };
 
